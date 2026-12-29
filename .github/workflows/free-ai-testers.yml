@@ -78,6 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           export OLLAMA_HOST=127.0.0.1:11434
+          export OLLAMA_ORIGINS="*"
           export OLLAMA_NUM_PARALLEL=1
           export OLLAMA_KEEP_ALIVE=60m
           nohup ollama serve > /tmp/ollama.log 2>&1 &
@@ -121,7 +122,7 @@ jobs:
               sleep 1
             fi
             : > /tmp/cloudflared.log
-            nohup cloudflared tunnel --no-autoupdate $PROTO_FLAG --url http://127.0.0.1:11434 > /tmp/cloudflared.log 2>&1 &
+            nohup cloudflared tunnel --no-autoupdate $PROTO_FLAG --http-host-header 127.0.0.1:11434 --url http://127.0.0.1:11434 > /tmp/cloudflared.log 2>&1 &
             CF_PID=$!
 
             for i in $(seq 1 25); do
@@ -140,6 +141,23 @@ jobs:
           if [ -z "$TUNNEL_URL" ]; then
             echo "::error::cloudflared failed after 5 attempts: $(tail -n 5 /tmp/cloudflared.log | tr '\n' ' ')"
             cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          # Verify the tunnel actually reaches Ollama (no 403 Host header rejection)
+          OK=0
+          for i in $(seq 1 15); do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "User-Agent: free-mobile-agent-testers/1.0" "$TUNNEL_URL/api/tags" || echo "000")
+            if [ "$HTTP_CODE" = "200" ]; then
+              OK=1
+              echo "Self-check passed: $TUNNEL_URL/api/tags returned HTTP 200"
+              break
+            fi
+            echo "Self-check attempt $i got HTTP $HTTP_CODE; waiting..."
+            sleep 3
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "::error::Tunnel self-check failed (last HTTP $HTTP_CODE) for slot ${{ matrix.slot }}"
             exit 1
           fi
 
