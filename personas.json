@@ -1,0 +1,37 @@
+[
+  {
+    "slot": 0,
+    "persona": "default-en",
+    "locale": "en-US",
+    "font_scale": "1.0",
+    "dark_mode": false
+  },
+  {
+    "slot": 1,
+    "persona": "large-text",
+    "locale": "en-US",
+    "font_scale": "1.8",
+    "dark_mode": false
+  },
+  {
+    "slot": 2,
+    "persona": "german-long-strings",
+    "locale": "de-DE",
+    "font_scale": "1.15",
+    "dark_mode": false
+  },
+  {
+    "slot": 3,
+    "persona": "arabic-rtl",
+    "locale": "ar-SA",
+    "font_scale": "1.0",
+    "dark_mode": false
+  },
+  {
+    "slot": 4,
+    "persona": "small-font-dark",
+    "locale": "en-US",
+    "font_scale": "0.85",
+    "dark_mode": true
+  }
+]

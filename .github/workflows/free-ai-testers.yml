@@ -1,0 +1,260 @@
+name: Free 5+5 AI Mobile Testers
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Fast CPU-friendly Ollama vision model"
+        required: true
+        default: "qwen3-vl:2b"
+        type: choice
+        options:
+          - qwen3-vl:2b
+          - qwen3-vl:4b
+          - qwen2.5vl:3b
+          - gemma3:4b
+      max_turns:
+        description: "Max UI actions per tester"
+        required: true
+        default: "25"
+        type: string
+      app_id:
+        description: "Android package ID to test (e.g. com.example.app)"
+        required: false
+        default: "com.android.settings"
+        type: string
+      apk_url:
+        description: "Optional direct URL to an APK to install (leave blank to test app_id)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: free-ai-testers-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  # ------------------------------------------------------------------
+  # 5 Model Server Runners (Ubuntu CPU + Ollama + Cloudflare Tunnel)
+  # ------------------------------------------------------------------
+  model-runner:
+    name: "Model Server [${{ matrix.slot }}]"
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [0, 1, 2, 3, 4]
+    steps:
+      - name: Install Ollama & cloudflared
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ollama.com/install.sh | sh
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
+          chmod +x /usr/local/bin/cloudflared
+
+      - name: Cache Ollama models
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-models-${{ runner.os }}-${{ inputs.model }}
+
+      - name: Start Ollama & pull model
+        run: |
+          set -euo pipefail
+          export OLLAMA_HOST=127.0.0.1:11434
+          export OLLAMA_NUM_PARALLEL=1
+          export OLLAMA_KEEP_ALIVE=60m
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          ollama pull "${{ inputs.model }}"
+
+      - name: Warm up model
+        run: |
+          curl -sf http://127.0.0.1:11434/api/generate \
+            -d '{"model":"${{ inputs.model }}","prompt":"ready","stream":false}' >/dev/null
+
+      - name: Start Cloudflare Quick Tunnel
+        run: |
+          set -euo pipefail
+          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:11434 > /tmp/cloudflared.log 2>&1 &
+
+          TUNNEL_URL=""
+          for i in $(seq 1 40); do
+            TUNNEL_URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$TUNNEL_URL" ]; then
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          echo "::add-mask::$TUNNEL_URL"
+          mkdir -p /tmp/handoff
+          printf '%s' "$TUNNEL_URL" > /tmp/handoff/url.txt
+          echo "Tunnel ready for slot ${{ matrix.slot }}"
+
+      - name: Publish tunnel URL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-url-${{ matrix.slot }}
+          path: /tmp/handoff/url.txt
+          retention-days: 1
+
+      - name: Wait for paired tester to finish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 180); do
+            DONE=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+              --jq '.artifacts[] | select(.name == "done-${{ matrix.slot }}") | .id' | head -n 1 || true)
+            if [ -n "$DONE" ]; then
+              echo "Tester slot ${{ matrix.slot }} finished. Shutting down model server."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for tester slot ${{ matrix.slot }}."
+
+  # ------------------------------------------------------------------
+  # 5 Android Emulator Tester Runners (paired 1:1 with model servers)
+  # ------------------------------------------------------------------
+  tester-runner:
+    name: "Tester [${{ matrix.slot }} - ${{ matrix.persona }}]"
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slot: 0
+            persona: "default-en"
+            locale: "en-US"
+            font_scale: "1.0"
+            dark_mode: "false"
+          - slot: 1
+            persona: "large-text"
+            locale: "en-US"
+            font_scale: "1.8"
+            dark_mode: "false"
+          - slot: 2
+            persona: "german-long-strings"
+            locale: "de-DE"
+            font_scale: "1.15"
+            dark_mode: "false"
+          - slot: 3
+            persona: "arabic-rtl"
+            locale: "ar-SA"
+            font_scale: "1.0"
+            dark_mode: "false"
+          - slot: 4
+            persona: "small-font-dark"
+            locale: "en-US"
+            font_scale: "0.85"
+            dark_mode: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Wait for paired model tunnel URL
+        id: wait_tunnel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 120); do
+            ART_ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+              --jq '.artifacts[] | select(.name == "tunnel-url-${{ matrix.slot }}") | .id' | head -n 1 || true)
+            if [ -n "$ART_ID" ]; then
+              mkdir -p /tmp/tunnel
+              gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > /tmp/tunnel.zip
+              unzip -qo /tmp/tunnel.zip -d /tmp/tunnel
+              TUNNEL_URL=$(cat /tmp/tunnel/url.txt | tr -d '\r\n')
+              echo "::add-mask::$TUNNEL_URL"
+              echo "url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+              echo "Received tunnel URL for slot ${{ matrix.slot }}"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Timed out waiting for tunnel-url-${{ matrix.slot }}"
+          exit 1
+
+      - name: Run Android emulator & vision-agent loop
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          MODEL_URL: ${{ steps.wait_tunnel.outputs.url }}
+          MODEL_NAME: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.max_turns }}
+          APP_ID: ${{ inputs.app_id }}
+          APK_URL: ${{ inputs.apk_url }}
+          FONT_SCALE: ${{ matrix.font_scale }}
+          DARK_MODE: ${{ matrix.dark_mode }}
+          PERSONA: ${{ matrix.persona }}
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          script: |
+            set -euo pipefail
+            mkdir -p results
+
+            adb shell settings put system font_scale "$FONT_SCALE"
+            if [ "$DARK_MODE" = "true" ]; then
+              adb shell cmd uimode night yes
+            fi
+
+            if [ -n "$APK_URL" ]; then
+              curl -fsSL "$APK_URL" -o /tmp/app.apk
+              adb install -r /tmp/app.apk
+            fi
+
+            adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 || true
+            sleep 3
+
+            python3 scripts/agent_loop.py
+
+      - name: Upload tester results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-slot-${{ matrix.slot }}-${{ matrix.persona }}
+          path: results/
+          retention-days: 7
+
+      - name: Signal paired model runner to stop
+        if: always()
+        run: |
+          mkdir -p /tmp/done
+          echo "done" > /tmp/done/done.txt
+
+      - name: Upload done signal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: done-${{ matrix.slot }}
+          path: /tmp/done/done.txt
+          retention-days: 1
