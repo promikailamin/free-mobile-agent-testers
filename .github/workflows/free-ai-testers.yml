@@ -64,8 +64,9 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL https://ollama.com/install.sh | sh
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
-          chmod +x /usr/local/bin/cloudflared
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          rm -f /tmp/cloudflared
 
       - name: Cache Ollama models
         uses: actions/cache@v4
@@ -87,6 +88,12 @@ jobs:
             fi
             sleep 1
           done
+
+          if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then
+            echo "Ollama failed to start:"
+            cat /tmp/ollama.log
+            exit 1
+          fi
 
           ollama pull "${{ inputs.model }}"
 
