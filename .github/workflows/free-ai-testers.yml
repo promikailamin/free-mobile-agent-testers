@@ -16,15 +16,25 @@ on:
       max_turns:
         description: "Max UI actions per tester"
         required: true
-        default: "25"
+        default: "20"
         type: string
       app_id:
-        description: "Android package ID to test (e.g. com.example.app)"
+        description: "Android package ID to test (e.g. pro.pixelx)"
         required: false
-        default: "com.android.settings"
+        default: "pro.pixelx"
         type: string
       apk_url:
-        description: "Optional direct URL to an APK to install (leave blank to test app_id)"
+        description: "Optional direct URL to an APK to install"
+        required: false
+        default: ""
+        type: string
+      artifact_repo:
+        description: "Optional GitHub repo owning the APK artifact (e.g. promikailamin/pixelx)"
+        required: false
+        default: ""
+        type: string
+      artifact_id:
+        description: "Optional GitHub Actions artifact ID containing the APK zip"
         required: false
         default: ""
         type: string
@@ -172,6 +182,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download APK artifact (if specified)
+        if: ${{ inputs.artifact_repo != '' && inputs.artifact_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/apk_art
+          gh api "repos/${{ inputs.artifact_repo }}/actions/artifacts/${{ inputs.artifact_id }}/zip" > /tmp/apk_art/artifact.zip
+          unzip -qo /tmp/apk_art/artifact.zip -d /tmp/apk_art
+          echo "Extracted files:"
+          ls -lh /tmp/apk_art
+          APK_FILE=$(find /tmp/apk_art -name "*.apk" | head -n 1 || true)
+          if [ -z "$APK_FILE" ]; then
+            echo "ERROR: No .apk found inside artifact zip!"
+            exit 1
+          fi
+          cp "$APK_FILE" /tmp/app.apk
+          ls -lh /tmp/app.apk
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -215,7 +244,7 @@ jobs:
           PERSONA: ${{ matrix.persona }}
         with:
           api-level: 34
-          target: google_apis
+          target: google_apis_playstore
           arch: x86_64
           profile: pixel_6
           script: |
@@ -227,13 +256,18 @@ jobs:
               adb shell cmd uimode night yes
             fi
 
-            if [ -n "$APK_URL" ]; then
+            if [ ! -f /tmp/app.apk ] && [ -n "$APK_URL" ]; then
               curl -fsSL "$APK_URL" -o /tmp/app.apk
-              adb install -r /tmp/app.apk
             fi
 
+            if [ -f /tmp/app.apk ]; then
+              echo "Installing /tmp/app.apk..."
+              adb install -r -d /tmp/app.apk
+            fi
+
+            echo "Launching $APP_ID..."
             adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 || true
-            sleep 3
+            sleep 4
 
             python3 scripts/agent_loop.py
 
