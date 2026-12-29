@@ -105,24 +105,40 @@ jobs:
       - name: Start Cloudflare Quick Tunnel
         run: |
           set -euo pipefail
-          TUNNEL_URL=""
-          for attempt in 1 2 3; do
-            echo "Starting cloudflared attempt $attempt..."
-            pkill -f cloudflared || true
-            : > /tmp/cloudflared.log
-            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:11434 > /tmp/cloudflared.log 2>&1 &
+          # Stagger startup slightly so all 5 runners don't hit Cloudflare simultaneously
+          sleep $(( ${{ matrix.slot }} * 4 ))
 
-            for i in $(seq 1 20); do
+          TUNNEL_URL=""
+          CF_PID=""
+          for attempt in 1 2 3 4 5; do
+            PROTO_FLAG=""
+            if [ "$attempt" -ge 2 ]; then
+              PROTO_FLAG="--protocol http2"
+            fi
+            echo "Starting cloudflared attempt $attempt ${PROTO_FLAG}..."
+            if [ -n "$CF_PID" ]; then
+              kill "$CF_PID" 2>/dev/null || true
+              sleep 1
+            fi
+            : > /tmp/cloudflared.log
+            nohup cloudflared tunnel --no-autoupdate $PROTO_FLAG --url http://127.0.0.1:11434 > /tmp/cloudflared.log 2>&1 &
+            CF_PID=$!
+
+            for i in $(seq 1 25); do
               TUNNEL_URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
               if [ -n "$TUNNEL_URL" ]; then
                 break 2
               fi
               sleep 2
             done
+
+            echo "Attempt $attempt did not produce a tunnel URL. Last lines:"
+            tail -n 5 /tmp/cloudflared.log || true
+            sleep $(( attempt * 5 ))
           done
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "::error::cloudflared failed after 3 attempts: $(tail -n 3 /tmp/cloudflared.log | tr '\n' ' ')"
+            echo "::error::cloudflared failed after 5 attempts: $(tail -n 5 /tmp/cloudflared.log | tr '\n' ' ')"
             cat /tmp/cloudflared.log
             exit 1
           fi
