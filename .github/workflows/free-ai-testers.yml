@@ -266,9 +266,10 @@ jobs:
           arch: x86_64
           profile: pixel_6
           script: |
-            set -euo pipefail
+            set -eu
             mkdir -p results
 
+            echo "Emulator ABI list: $(adb shell getprop ro.product.cpu.abilist)"
             adb shell settings put system font_scale "$FONT_SCALE"
             if [ "$DARK_MODE" = "true" ]; then
               adb shell cmd uimode night yes
