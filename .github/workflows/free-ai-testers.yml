@@ -105,18 +105,24 @@ jobs:
       - name: Start Cloudflare Quick Tunnel
         run: |
           set -euo pipefail
-          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:11434 > /tmp/cloudflared.log 2>&1 &
-
           TUNNEL_URL=""
-          for i in $(seq 1 40); do
-            TUNNEL_URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then
-              break
-            fi
-            sleep 2
+          for attempt in 1 2 3; do
+            echo "Starting cloudflared attempt $attempt..."
+            pkill -f cloudflared || true
+            : > /tmp/cloudflared.log
+            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:11434 > /tmp/cloudflared.log 2>&1 &
+
+            for i in $(seq 1 20); do
+              TUNNEL_URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+              if [ -n "$TUNNEL_URL" ]; then
+                break 2
+              fi
+              sleep 2
+            done
           done
 
           if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::cloudflared failed after 3 attempts: $(tail -n 3 /tmp/cloudflared.log | tr '\n' ' ')"
             cat /tmp/cloudflared.log
             exit 1
           fi
@@ -265,58 +271,7 @@ jobs:
           target: google_apis_playstore
           arch: x86_64
           profile: pixel_6
-          script: |
-            mkdir -p results
-            bash <<'EOF'
-            set -euo pipefail
-            exec > >(tee -a results/debug.log) 2>&1
-            on_err() {
-              rc=$?
-              echo "::error::Tester script failed (exit $rc): $(tail -n 3 results/debug.log | tr '\n' ' ')"
-              exit "$rc"
-            }
-            trap on_err ERR
-
-            echo "=== Tester $PERSONA starting ==="
-            echo "PWD: $(pwd)"
-            ls -la scripts/
-            echo "Emulator ABI list: $(adb shell getprop ro.product.cpu.abilist || true)"
-            adb shell settings put system font_scale "$FONT_SCALE"
-            if [ "$DARK_MODE" = "true" ]; then
-              adb shell cmd uimode night yes
-            fi
-
-            if [ ! -f /tmp/app.apk ] && [ -n "$APK_URL" ]; then
-              echo "Downloading APK from APK_URL..."
-              curl -fsSL "$APK_URL" -o /tmp/app.dl
-              if file /tmp/app.dl | grep -qi zip; then
-                mkdir -p /tmp/app_zip
-                unzip -qo /tmp/app.dl -d /tmp/app_zip || true
-                APK_FILE=$(find /tmp/app_zip -name "*.apk" | head -n 1 || true)
-                if [ -n "$APK_FILE" ]; then
-                  cp "$APK_FILE" /tmp/app.apk
-                else
-                  cp /tmp/app.dl /tmp/app.apk
-                fi
-              else
-                cp /tmp/app.dl /tmp/app.apk
-              fi
-            fi
-
-            if [ -f /tmp/app.apk ]; then
-              echo "Installing /tmp/app.apk ($(ls -lh /tmp/app.apk))..."
-              adb install -r -d /tmp/app.apk
-            else
-              echo "No /tmp/app.apk found."
-            fi
-
-            echo "Launching $APP_ID..."
-            adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 || true
-            sleep 4
-
-            echo "Running agent_loop.py..."
-            python3 scripts/agent_loop.py
-            EOF
+          script: bash scripts/run_tester.sh
 
       - name: Upload tester results
         if: always()
